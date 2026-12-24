@@ -2,9 +2,9 @@
 
 A template file preprocessor for [progressively enhancing](https://en.wikipedia.org/wiki/Progressive_enhancement) web components in Node.js.
 
-It works by reading a directory of HTML templates for your web application, identifying any web components, and replacing custom element invocations with fallback markup that will work if JavaScript is disabled which will then be progressively enhanced into the desired web component when the JavaScript loads.
+It reads a directory of HTML templates, finds the web components in them, and replaces custom element invocations with markup that works without JavaScript and is then progressively enhanced into the desired web component when the JavaScript loads.
 
-This allows you to use web components in server-side templating the same way you would with client-side templating without creating a hard dependency on JavaScript for rendering templates with web components and without having to write two different templates for each context.
+This allows you to use web components in server-side templates the same way you would in client-side ones, without depending on JavaScript to render them and without writing two different templates.
 
 This module was built and is maintained by the [Roosevelt web framework](https://rooseveltframework.org) [team](https://rooseveltframework.org/contributors), but it can be used independently of Roosevelt as well.
 
@@ -18,8 +18,10 @@ This module was built and is maintained by the [Roosevelt web framework](https:/
 
 ## Technique
 
-To leverage this module's progressive enhancement technique, you will need to follow some simple rules when authoring your web component:
+To leverage this module's progressive enhancement technique, follow these rules when authoring your web component:
 
-1. Always define the markup structure using a `<template>` element. The definition can exist anywhere in any of your templates, but the definition must exist.
-2. The template element you create to define your web component must have an `id` matching the name of the web component. So `<my-component>` must have a corresponding `<template id="my-component">` somewhere in your templates.
-3. Use `${templateLiteral}` values for values in your `<template>` markup. See "Usage" for more details.
+1. Define the markup in a `<template>` element, anywhere in any of your templates.
+2. Give the `<template>` an `id` matching the name of the web component. So `<my-component>` needs a `<template id="my-component">`.
+3. Use `${templateLiterals}` in the `<template>` for values that come from attributes.
+
+See [usage](./USAGE.md) for more details.

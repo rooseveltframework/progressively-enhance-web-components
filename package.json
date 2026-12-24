@@ -1,6 +1,7 @@
 {
   "name": "progressively-enhance-web-components",
-  "description": "\ud83d\udd78\ufe0f Template file preprocessor for progressively enhancing web components.",
+  "description": "🕸️ Template file preprocessor for progressively enhancing web components.",
+  "version": "2.2.0",
   "author": "Roosevelt Framework Team <rooseveltframework@gmail.com>",
   "contributors": [
     {
@@ -8,49 +9,13 @@
       "url": "https://github.com/rooseveltframework/progressively-enhance-web-components/graphs/contributors"
     }
   ],
-  "version": "2.1.0",
-  "homepage": "https://rooseveltframework.org/docs/progressively-enhance-web-components/latest",
   "license": "CC-BY-4.0",
-  "main": "progressively-enhance-web-components.js",
-  "files": [
-    "progressively-enhance-web-components.js",
-    "CHANGELOG.md",
-    "CONFIGURATION.md",
-    "USAGE.md"
-  ],
-  "engines": {
-    "node": ">=22.0.0"
-  },
-  "dependencies": {
-    "js-beautify": "2.0.3",
-    "jsdom": "31.0.1"
-  },
-  "devDependencies": {
-    "@playwright/test": "1.65.1",
-    "standard": "17.1.2"
-  },
-  "standard": {
-    "ignore": [
-      "dist/",
-      "playwright-report/",
-      "sampleApps/express/public",
-      "test-results/"
-    ]
-  },
-  "scripts": {
-    "lint": "standard",
-    "lint-fix": "standard --fix",
-    "test": "npm run test-node && npm run test-browser",
-    "test-node": "node --test test/test.js",
-    "test-browser": "playwright test",
-    "coverage": "node --test --experimental-test-coverage test/test.js",
-    "express-sample": "node -e \"process.chdir('sampleApps/express'); require('./sampleApps/express/server.js')\"",
-    "sample": "npm run express-sample"
-  },
+  "homepage": "https://rooseveltframework.org/docs/progressively-enhance-web-components/latest",
   "repository": {
     "type": "git",
-    "url": "git://github.com/rooseveltframework/progressively-enhance-web-components.git"
+    "url": "git+https://github.com/rooseveltframework/progressively-enhance-web-components.git"
   },
+  "funding": "https://www.paypal.com/donate/?hosted_button_id=2L2X8GRXZCGJ6",
   "keywords": [
     "progressively enhance",
     "progressively",
@@ -65,5 +30,40 @@
     "custom",
     "elements"
   ],
-  "funding": "https://www.paypal.com/donate/?hosted_button_id=2L2X8GRXZCGJ6"
+  "main": "progressively-enhance-web-components.js",
+  "files": [
+    "progressively-enhance-web-components.js",
+    "CHANGELOG.md",
+    "CONFIGURATION.md",
+    "USAGE.md"
+  ],
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
+  "dependencies": {
+    "js-beautify": "2.0.3",
+    "jsdom": "31.3.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "standard": "17.1.2"
+  },
+  "standard": {
+    "ignore": [
+      "dist/",
+      "playwright-report/",
+      "sampleApps/express/public",
+      "test-results/"
+    ]
+  },
+  "scripts": {
+    "sample": "npm run express-sample",
+    "express-sample": "node -e \"process.chdir('sampleApps/express'); require('./sampleApps/express/server.js')\"",
+    "lint": "standard",
+    "lint-fix": "standard --fix",
+    "test": "npm run test-node && npm run test-browser",
+    "test-node": "node --test test/test.js",
+    "test-browser": "playwright test",
+    "coverage": "node --test --experimental-test-coverage test/test.js"
+  }
 }

@@ -7,7 +7,8 @@
         <dd><input type="text" name="your_name" id="your_name" value=""></dd>
         <dt><label for="story">Tell me a story:</label></dt>
         <dd>
-          <word-count text="Once upon a time... " elId="story">
+          <word-count goal="100">
+            <textarea slot="field" rows="10" cols="50" name="story" id="story">Once upon a time... </textarea>
             <p slot="description">Type your story in the box above!</p>
           </word-count>
         </dd>

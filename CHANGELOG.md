@@ -1,3 +1,25 @@
+## 2.2.0
+
+- Fixed a folder that a symbolic link points to only being enhanced in one of the places it appears.
+- Fixed `light` mode dropping children that have no `slot` attribute, and moving the others out of tags such as `<if admin>`.
+- Fixed template language tags (`{{ }}`, `{% %}`, `{# #}`, `{! !}` and `<% %>`) being altered in invocations and in component definitions.
+- Fixed the rest of a file not being enhanced after a template language comment, an `<svg>` or a sentence that mentions an element such as `<template>` or `<title>`.
+- Fixed scripts, stylesheets and JSON files in `templatesDir` being enhanced as if they were templates.
+- Fixed the children of an invocation being altered, such as attribute names being lower cased and loops being moved out of tables.
+- Fixed a `${templateLiteral}` in the name of an element or an attribute, such as `<h${level}>` or `<details ${state}>`, not being filled in.
+- Fixed a component in a `<p>` being shown twice when its fallback holds a block element such as a `<div>`, and likewise a link inside a link and a button inside a button.
+- Fixed visible white space being added to components used in a sentence, and white space in an empty default slot hiding the slot's own contents.
+- Fixed nested components doubling the size of the output at every level in `both` mode.
+- Fixed the fallback leaving out a slot's own contents when the invocation gives that slot nothing.
+- Fixed the fallback of `light` mode being shown a second time, in the default slot of a component, once it upgrades.
+- Fixed an attribute value holding `-->` ending a comment it is written into.
+- Fixed what follows a self-closing nested invocation being put inside it.
+- Fixed an unquoted attribute value ending in a slash, such as `<my-link to=/about/>`, being read as a self-closing tag.
+- Fixed invocations and closing tags inside attribute values being treated as markup.
+- Fixed a component that invokes itself causing a warning, and a second `data-enhanced`, when the inner invocation is already marked.
+- Improved beautifying performance by about 30%.
+- Updated dependencies.
+
 ## 2.1.0
 
 - Breaking: Changed attribute values to be escaped when they are written into a component's markup. Previously a value was pasted into the markup as it was, so one holding a quote or an angle bracket broke the attribute or element it landed in, and an entity such as `&lt;b&gt;` came out as a real `<b>` element. Pass markup as slotted children rather than through an attribute.
