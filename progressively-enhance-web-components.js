@@ -5,20 +5,23 @@ const beautify = require('js-beautify').html
 
 const MODULE_NAME = 'progressively-enhance-web-components'
 
-// every file under a directory, in an order that is the same on every platform
+// scripts, stylesheets and json files, which are skipped
+const NOT_A_TEMPLATE = /\.(?:[cm]?[jt]sx?|css|scss|sass|less|json|map)$/i
+
+// lists every template under a directory in alphabetical order, skipping hidden files and folders
 //
-// the order matters: when two templates share an id the later one wins, and readdir hands entries back in whatever order the filesystem keeps them. hidden files and hidden directories are both skipped, so a .git or a .preprocessed_views folder kept inside the templates directory is not read as templates. symbolic links are followed, and a directory reached a second time through one is not walked again, so a link pointing back up the tree cannot loop forever
-function loopThroughFilesSync (dir, visited = new Set()) {
+// `ancestors` holds the directories being walked, which stops a symbolic link that points back up the tree from looping
+function loopThroughFilesSync (dir, ancestors = []) {
   let realDir
   let entries
   try {
     realDir = fs.realpathSync(dir)
     entries = fs.readdirSync(dir, { withFileTypes: true })
-  } catch {
+  } catch (error) {
+    console.warn(`${MODULE_NAME}: ${dir} could not be read (${error.code}), so nothing in it is enhanced`)
     return []
   }
-  if (visited.has(realDir)) return []
-  visited.add(realDir)
+  if (ancestors.includes(realDir)) return []
   const fileList = []
   entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
   for (const entry of entries) {
@@ -29,18 +32,16 @@ function loopThroughFilesSync (dir, visited = new Set()) {
       try {
         kind = fs.statSync(entryPath)
       } catch {
-        continue // a link to nothing
+        continue // broken link
       }
     }
-    if (kind.isDirectory()) fileList.push(...loopThroughFilesSync(entryPath, visited))
-    else if (kind.isFile()) fileList.push(entryPath)
+    if (kind.isDirectory()) fileList.push(...loopThroughFilesSync(entryPath, [...ancestors, realDir]))
+    else if (kind.isFile() && !NOT_A_TEMPLATE.test(entry.name)) fileList.push(entryPath)
   }
   return fileList
 }
 
-// the contents of a file, or null when it is not text this module should read
-//
-// a null byte near the start is the usual sign of a binary file, and checking only the start means a large image or video is not read in full just to be thrown away. anything else is read as utf-8 and rejected if it is not valid utf-8. testing each byte for printable ascii, as this once did, rejected every template holding an accented letter, a curly quote or an emoji, and so silently enhanced nothing in them
+// reads a text file, or returns null if it cannot be read, has a null byte near its start, or is not valid utf-8
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 function readTextFile (filePath, bytesToCheck = 8000) {
   try {
@@ -58,55 +59,93 @@ function readTextFile (filePath, bytesToCheck = 8000) {
   }
 }
 
-// lower case the ascii letters and nothing else
+// template language tags, as [opening, closing, what cannot be inside]. the last stops a stray {{ in prose from pairing with a later }}, and defaults to the opening
 //
-// tag names are matched case insensitively by searching a lower cased copy of the markup and using the positions found in it on the original. String.prototype.toLowerCase cannot be used for that: a few characters lower case to more than one code unit, İ becoming i̇ for one, and every position after such a character would then point at the wrong place in the original
+// each tag is swapped for a token while a file is processed, because an html parser would alter it. html comments, scripts and styles are matched first in order to skip them
+const TEMPLATE_TAGS = [['{{!--', '--}}'], ['{{!', '}}'], ['{{', '}}', '</'], ['{%', '%}', '</'], ['{#', '#}'], ['{!', '!}'], ['<%', '%>']]
+  .map(([open, close, never = open]) => [open, close, never].map(text => text.replace(/[{}]/g, '\\$&')))
+  .map(([open, close, never]) => `${open}(?:(?!${open}|${never})[\\s\\S])*?${close}`)
+const TEMPLATE_SYNTAX = new RegExp(`<!--[\\s\\S]*?-->|<(script|style)(?=[\\s/>])[\\s\\S]*?</\\1\\s*>|(${TEMPLATE_TAGS.join('|')})`, 'gi')
+
+// the token that stands in for something held: its index between two U+FDD0 noncharacters
+const TOKEN = /\uFDD0(\d+)\uFDD0/g
+
+// the value given to an attribute that has none and has template syntax in its name, such as {{#if open}}. `restore` removes it, so that no ="" is written after the name
+const NO_VALUE = '\uFDD1'
+const HOLDS_TEMPLATE_SYNTAX = /[\uFDD0{]/
+
+// the template language tags that open and close a block, such as {{#if a}} and {{/if}}, {% if a %} and {% endif %}, or <% if (a) { %> and <% } %>
+const OPENS_BLOCK = /^\{\{~?\s*[#^]\s*[^\s~}]|^\{%[-~+]?\s*(?:if\w*|unless|for|case|with)\b|\{\s*[-_]?%>$/
+const CLOSES_BLOCK = /^\{\{~?\s*\/|^\{%[-~+]?\s*end|^<%[-_]?\s*\}/
+
+// matches styles and scripts that may contain template syntax
+const COULD_BE_TEMPLATED = /\{[{%#!]|<%|\{[\w$.|-]+\}/
+
+// lower cases ascii letters only, which keeps every character at the same position
 const asciiLowerCase = text => text.replace(/[A-Z]+/g, letters => letters.toLowerCase())
 
-// whether the character after a tag name ends it, so that <my-thing> is not mistaken for <my-thing-two>
+// lists the opening tags and template language tags in some markup, leaving out those in attributes
+const TAGS = /(<[a-z][\w:.-]*)(?=[\s/>])(?:[^"'>]|"[^"]*"|'[^']*')*>|\uFDD0\d+\uFDD0|\$?\{[\w$.|-]+\}/gi
+const tagsIn = markup => [...markup.matchAll(TAGS)].map(([tag, opening]) => opening ? asciiLowerCase(opening) : tag)
+
+// whether a character ends a tag name
 const endsTagName = character => /[\s/>]/.test(character || '')
 
-// where the opening tag that begins at `from` ends
+// whether text is only html white space, which does not include a non-breaking space
+const isBlank = text => !/[^\t\n\f\r ]/.test(text)
+
+// finds where the opening tag at `from` ends and whether it closes itself, or returns null if it never ends
 //
-// quotes are followed so that a greater than sign inside an attribute value does not look like the end of the tag. a quote only opens a value straight after an equals sign, as it does for the html parser, so an apostrophe in a bare attribute such as <my-thing don't> does not swallow the rest of the file
-function endOfOpeningTag (markup, from) {
-  let quote = null
-  let valueMayStart = false
+// attribute values are tracked, so a > inside quotes and a / at the end of an unquoted value are part of the value
+function readOpeningTag (markup, from) {
+  let value = null // the quote around the current attribute value, 'unquoted' in one without quotes, or '=' just before one
   for (let i = from + 1; i < markup.length; i++) {
     const character = markup[i]
-    if (quote) {
-      if (character === quote) quote = null
-    } else if (valueMayStart && (character === '"' || character === "'")) {
-      quote = character
-      valueMayStart = false
-    } else if (character === '>') return i
-    else if (character === '=') valueMayStart = true
-    else if (!/\s/.test(character)) valueMayStart = false
+    if (value === '"' || value === "'") {
+      if (character === value) value = null
+    } else if (character === '>') return { end: i, closesItself: markup[i - 1] === '/' && value !== 'unquoted' }
+    else if (/\s/.test(character)) {
+      if (value === 'unquoted') value = null
+    } else if (value === '=') value = character === '"' || character === "'" ? character : 'unquoted'
+    else if (character === '=' && !value) value = '='
   }
-  return -1
+  return null
 }
 
-// elements whose contents the html parser reads as text rather than as markup, so that a tag written inside one is not a tag at all
+// elements whose contents are parsed as text
 const RAW_TEXT_ELEMENTS = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes'])
 
-// the stretches of markup in which a custom element written there is not one this module should enhance
+// finds where the closing tag of a raw text element ends, or returns -1 if it is never closed
+function endOfRawText (lowerMarkup, name, from) {
+  let close = lowerMarkup.indexOf(`</${name}`, from)
+  while (close !== -1 && !endsTagName(lowerMarkup[close + name.length + 2])) close = lowerMarkup.indexOf(`</${name}`, close + 1)
+  const end = close === -1 ? -1 : lowerMarkup.indexOf('>', close)
+  return end === -1 ? -1 : end + 1
+}
+
+// finds the parts of some markup where custom elements are left alone, as sorted [start, end) pairs: comments, raw text elements, tag attributes, and <template> elements that are not declarative shadow roots
 //
-// those are comments, the contents of the raw text elements above, and <template> elements other than declarative shadow roots. a comment and a raw text element do not render what is written in them as elements at all: expanding an invocation written inside a <script> string broke the script by writing double quotes into it. a plain <template> is not rendered either, and one that defines a component is cloned by the component's own javascript, so it has to stay as it was written. a declarative shadow root is rendered by the parser, so a custom element inside one is enhanced like any other
-//
-// each range is [start, end), sorted and not overlapping
+// an element that is never closed is not ignored, so that mentioning a <title> in prose does not hide the rest of the file
 function ignoredRanges (markup, lowerMarkup) {
   const ranges = []
-  let templateDepth = 0
-  let templateStart = -1
+  let template = null // the plain <template> being skipped. its `depth` is how many are open, itself included
+  let foreign = 0 // how many <svg> and <math> elements are open
   let at = 0
   while (true) {
     const lessThan = lowerMarkup.indexOf('<', at)
-    if (lessThan === -1) break
+    if (lessThan === -1) {
+      if (!template) return ranges
+      // the template was never closed, so carry on from the end of its opening tag
+      ranges.push([template.start + 1, template.openingTagEnd])
+      at = template.openingTagEnd
+      foreign = template.foreign
+      template = null
+      continue
+    }
     if (lowerMarkup.startsWith('<!--', lessThan)) {
-      const commentEnd = lowerMarkup.indexOf('-->', lessThan + 4)
-      const end = commentEnd === -1 ? markup.length : commentEnd + 3
-      if (!templateDepth) ranges.push([lessThan, end])
-      at = end
+      const commentEnd = lowerMarkup.indexOf('-->', lessThan + 2) // <!--> is a complete comment
+      at = commentEnd === -1 ? markup.length : commentEnd + 3
+      if (!template) ranges.push([lessThan, at])
       continue
     }
     const tag = /^<(\/?)([a-z][^\s/>]*)/.exec(lowerMarkup.slice(lessThan, lessThan + 256))
@@ -118,39 +157,42 @@ function ignoredRanges (markup, lowerMarkup) {
     if (closing) {
       const end = lowerMarkup.indexOf('>', lessThan)
       at = end === -1 ? markup.length : end + 1
-      if (name === 'template' && templateDepth && !--templateDepth) ranges.push([templateStart, at])
+      if (name === 'svg' || name === 'math') foreign = Math.max(foreign - 1, 0)
+      else if (name === 'template' && template && !--template.depth) {
+        ranges.push([template.start, at])
+        template = null
+      }
       continue
     }
-    const openingTagEnd = endOfOpeningTag(markup, lessThan)
-    if (openingTagEnd === -1) break
-    if (name === 'plaintext') { // nothing after it is markup, not even a closing tag
-      if (!templateDepth) ranges.push([lessThan, markup.length])
-      at = markup.length
-    } else if (RAW_TEXT_ELEMENTS.has(name)) {
-      let close = lowerMarkup.indexOf(`</${name}`, openingTagEnd)
-      while (close !== -1 && !endsTagName(lowerMarkup[close + name.length + 2])) close = lowerMarkup.indexOf(`</${name}`, close + 1)
-      const closeEnd = close === -1 ? -1 : lowerMarkup.indexOf('>', close)
-      const end = closeEnd === -1 ? markup.length : closeEnd + 1
-      if (!templateDepth) ranges.push([lessThan, end])
-      at = end
-    } else {
-      if (name === 'template') {
-        // inside a plain template every nested template is counted, a shadow root or not, so that the closing tags pair up
-        const isShadowRoot = /\sshadowrootmode\s*=/.test(lowerMarkup.slice(lessThan, openingTagEnd))
-        if (templateDepth) templateDepth++
-        else if (!isShadowRoot) {
-          templateDepth = 1
-          templateStart = lessThan
-        }
-      }
-      at = openingTagEnd + 1
+    const openingTag = readOpeningTag(markup, lessThan)
+    if (!openingTag) {
+      at = lessThan + 1
+      continue
     }
+    at = openingTag.end + 1
+    if (name === 'plaintext') { // everything after it is text
+      if (!template) ranges.push([lessThan, markup.length])
+      at = markup.length
+      continue
+    }
+    // raw text elements can only close themselves inside svg and mathml
+    const rawTextEnd = RAW_TEXT_ELEMENTS.has(name) && !(foreign && openingTag.closesItself) ? endOfRawText(lowerMarkup, name, at) : -1
+    if (rawTextEnd !== -1) {
+      if (!template) ranges.push([lessThan, rawTextEnd])
+      at = rawTextEnd
+      continue
+    }
+    if ((name === 'svg' || name === 'math') && !openingTag.closesItself) foreign++
+    if (name === 'template') {
+      // count nested templates of any kind, so that the closing tags pair up
+      if (template) template.depth++
+      else if (!/\sshadowrootmode\s*=/.test(lowerMarkup.slice(lessThan, openingTag.end))) template = { start: lessThan, openingTagEnd: at, depth: 1, foreign }
+    }
+    if (!template) ranges.push([lessThan + 1 + name.length, openingTag.end])
   }
-  if (templateDepth) ranges.push([templateStart, markup.length]) // a template never closed takes the rest of the file with it
-  return ranges
 }
 
-// the end of the ignored range holding `position`, or -1 when it is not in one
+// finds the end of the ignored range holding `position`, or returns -1 if there is none
 function endOfIgnoredRange (ranges, position) {
   let low = 0
   let high = ranges.length - 1
@@ -164,7 +206,7 @@ function endOfIgnoredRange (ranges, position) {
   return -1
 }
 
-// where the next tag beginning with `opening` (such as `<my-thing` or `</my-thing`) is, skipping the ignored ranges and any longer name that only begins the same way
+// finds the next opening or closing tag outside the ignored ranges. `opening` is the start of the tag and its whole name, such as `</my-thing`
 function findTag (lowerMarkup, ranges, opening, from) {
   let at = from
   while (true) {
@@ -177,24 +219,22 @@ function findTag (lowerMarkup, ranges, opening, from) {
   }
 }
 
-// the span of markup an element occupies, from the < that opens it to the > that closes it
-//
-// a regular expression cannot answer this. it has no way to pair an opening tag with the closing tag that belongs to it, so an element holding another of the same name ended at the inner closing tag and left the outer one behind as stray text
+// finds where an element starts and ends, counting nested elements of the same name, or returns null if it is never closed
 function elementSpan (markup, lowerMarkup, ranges, name, start) {
-  const openingTagEnd = endOfOpeningTag(markup, start)
-  if (openingTagEnd === -1) return null
-  if (markup[openingTagEnd - 1] === '/') return { start, end: openingTagEnd + 1 } // closed itself, so there is no closing tag to pair it with
+  const openingTag = readOpeningTag(markup, start)
+  if (!openingTag) return null
+  if (openingTag.closesItself) return { start, end: openingTag.end + 1 }
   let depth = 1
-  let at = openingTagEnd + 1
+  let at = openingTag.end + 1
   while (true) {
     const nextClosing = findTag(lowerMarkup, ranges, `</${name}`, at)
     if (nextClosing === -1) return null // never closed
     const nextOpening = findTag(lowerMarkup, ranges, `<${name}`, at)
     if (nextOpening !== -1 && nextOpening < nextClosing) {
-      const nestedOpeningTagEnd = endOfOpeningTag(markup, nextOpening)
-      if (nestedOpeningTagEnd === -1) return null
-      if (markup[nestedOpeningTagEnd - 1] !== '/') depth++ // one that closed itself has no closing tag of its own to wait for
-      at = nestedOpeningTagEnd + 1
+      const nestedOpeningTag = readOpeningTag(markup, nextOpening)
+      if (!nestedOpeningTag) return null
+      if (!nestedOpeningTag.closesItself) depth++ // one that closes itself has no closing tag
+      at = nestedOpeningTag.end + 1
       continue
     }
     const closingTagEnd = markup.indexOf('>', nextClosing)
@@ -204,7 +244,7 @@ function elementSpan (markup, lowerMarkup, ranges, name, start) {
   }
 }
 
-// where the next opening tag of any of these custom elements is, and which of them it opens
+// finds the next opening tag of any of these custom elements
 function nextInvocation (lowerMarkup, ranges, names, from) {
   let at = from
   while (true) {
@@ -221,24 +261,18 @@ function nextInvocation (lowerMarkup, ranges, names, from) {
   }
 }
 
-// whether a template id names a custom element, which is what makes it a component definition rather than any other use of a <template>
-//
-// without this a page holding <template id="header"> for some other script had every <header> on the site treated as an invocation of it. the rule is the one customElements.define enforces: it starts with a lower case ascii letter, holds a hyphen and no ascii upper case letters, and is not one of the hyphenated names svg and mathml already use
+// whether an id is a valid custom element name, by the rules customElements.define uses
 const POTENTIAL_CUSTOM_ELEMENT_NAME = /^[a-z][-.0-9_a-z·À-ÖØ-öø-ͽͿ-῿‌-‍‿-⁀⁰-↏Ⰰ-⿯、-퟿豈-﷏ﷰ-�\u{10000}-\u{EFFFF}]*$/u
 const RESERVED_NAMES = new Set(['annotation-xml', 'color-profile', 'font-face', 'font-face-src', 'font-face-uri', 'font-face-format', 'font-face-name', 'missing-glyph'])
 const isCustomElementName = name => name.includes('-') && POTENTIAL_CUSTOM_ELEMENT_NAME.test(name) && !RESERVED_NAMES.has(name)
 
-// the ways an invocation can be enhanced
-//
-// `light` writes the component's markup into the element as fallback content, which is what this module has always done. `shadow` writes it into a declarative shadow root instead, which keeps the styles and slots a fallback cannot use and needs nothing swapped once the component upgrades. `both` writes each of them, so that a browser which builds the shadow root renders that and one which does not renders the fallback
+// the ways an invocation can be enhanced: `light` writes fallback markup into the element, `shadow` writes a declarative shadow root, and `both` writes the two together
 const MODES = new Set(['light', 'shadow', 'both'])
 
-// what says an invocation has been enhanced already, so that running this over the same markup twice does not stack a second copy of everything onto it
-//
-// this module adds it to every element it touches, and a developer who has written a component's markup out for themselves can write it too, which is how such an invocation is left as it stands
+// marks an element as already enhanced. developers can add it themselves to opt an element out
 const ENHANCED_ATTRIBUTE = 'data-enhanced'
 
-// an element carrying a declarative shadow root already was written out by hand, and a second one is not something a browser will build: it refuses it and reports the refusal to the console. so that element is left alone whether or not anyone marked it
+// whether an element is marked as enhanced or already has a declarative shadow root
 function alreadyEnhanced (element) {
   if (element.hasAttribute(ENHANCED_ATTRIBUTE)) return true
   for (const child of element.children) {
@@ -247,16 +281,14 @@ function alreadyEnhanced (element) {
   return false
 }
 
-// the name of a slot no component defines, which is what keeps the fallback markup of `both` out of the component
-//
-// a browser that builds the shadow root leaves a child naming a slot that does not exist unassigned, and an unassigned child is not rendered, so the fallback sits there inert. without the name a default <slot> would catch it and project the fallback back into the component beside the real content. a browser that does not build the shadow root has no slots to assign anything to, ignores the attribute, and renders the fallback, which is the whole point of it
+// the slot that fallback markup is assigned to. no component defines it, so the fallback is not rendered once the element has a shadow root
 const FALLBACK_SLOT = 'pewc-fallback'
 
-// marks every top level node of the fallback markup as belonging to that slot
-function holdOutOfSlots (container) {
+// assigns each top level node of the fallback to that slot, wrapping text in a <span> if `isShown` accepts it
+function holdOutOfSlots (container, isShown) {
   for (const node of [...container.childNodes]) {
-    if (node.nodeType === 1) node.setAttribute('slot', FALLBACK_SLOT) // an element can carry the attribute itself
-    else if (node.nodeType === 3 && node.textContent.trim()) { // text cannot, so it is given something that can
+    if (node.nodeType === 1) node.setAttribute('slot', FALLBACK_SLOT)
+    else if (node.nodeType === 3 && isShown(node)) {
       const wrapper = container.ownerDocument.createElement('span')
       node.replaceWith(wrapper)
       wrapper.setAttribute('slot', FALLBACK_SLOT)
@@ -265,18 +297,50 @@ function holdOutOfSlots (container) {
   }
 }
 
-// puts the attribute values of an invocation where the ${templateLiterals} of its definition are
-//
-// this works on the dom rather than on serialized markup. replacing text in serialized markup wrote each value in exactly as it was, so a value holding a quote or an angle bracket broke the attribute or the element it landed in, and the value having been decoded from its entities on the way in meant &lt;b&gt; arrived as a real <b>. setting the text of a node lets the serializer escape it for wherever it ended up. it also means each literal is looked up once by name, rather than every attribute name being made into a regular expression, which a name such as a.b or :value is not safe to be, and rather than every value being a replacement pattern, in which $& and $1 mean something
+// elements the parser closes early: a <p> at a block element, and an <a> or <button> at another of the same
+const CLOSED_BY_CONTENTS = new Set(['p', 'a', 'button'])
+
+// a ${templateLiteral}, and what can be used as the name of an element or attribute
 const TEMPLATE_LITERAL = /\$\{([^}]+)\}/g
-function fillTemplateLiterals (node, values) {
-  const fill = text => text.replace(TEMPLATE_LITERAL, (literal, name) => values.get(name.toLowerCase()) ?? literal)
-  for (const child of node.childNodes) {
-    if (child.nodeType === 1) {
-      for (const attribute of child.attributes) attribute.value = fill(attribute.value)
-      if (child.tagName === 'TEMPLATE') fillTemplateLiterals(child.content, values)
-      fillTemplateLiterals(child, values)
-    } else if (child.nodeType === 3 || child.nodeType === 8) child.data = fill(child.data) // text and comments
+const NAME = /^[^\s<>/"'=]+$/
+
+// fills in the literals in the names of an element and its attributes, as in <h${level}> and <input ${state}>, and returns the resulting element
+//
+// an attribute literal can be given several names or none. a value that is not a valid name is ignored
+function fillNames (element, fill) {
+  for (const { name, value } of [...element.attributes]) {
+    const filled = fill(name)
+    const names = filled.split(/\s+/).filter(Boolean)
+    if (filled === name || !names.every(name => NAME.test(name))) continue
+    element.removeAttribute(name)
+    for (const name of names) element.setAttribute(name, value)
+  }
+  const elementName = fill(element.localName)
+  if (elementName === element.localName || !NAME.test(elementName)) return element
+  // createElement refuses names with template syntax in them, such as h{level}, so this one is parsed
+  const holder = element.ownerDocument.createElement('template')
+  holder.innerHTML = `<${elementName}></${elementName}>`
+  const renamed = holder.content.firstElementChild
+  if (!renamed) return element
+  for (const attribute of element.attributes) renamed.setAttributeNode(attribute.cloneNode())
+  renamed.append(...element.childNodes)
+  element.replaceWith(renamed)
+  return renamed
+}
+
+// fills in every literal under a node using `fill`
+//
+// values are set as text, which is escaped when it is serialized. comments are not, so > is escaped here
+function fillTemplateLiterals (parent, fill) {
+  for (const child of [...parent.childNodes]) {
+    if (child.nodeType === 3) child.data = fill(child.data)
+    else if (child.nodeType === 8) child.data = fill(child.data, value => value.replaceAll('>', '&gt;'))
+    else if (child.nodeType === 1) {
+      const element = fillNames(child, fill)
+      for (const attribute of element.attributes) attribute.value = !attribute.value && HOLDS_TEMPLATE_SYNTAX.test(attribute.name) ? NO_VALUE : fill(attribute.value)
+      if (element.localName === 'template') fillTemplateLiterals(element.content, fill)
+      fillTemplateLiterals(element, fill)
+    }
   }
 }
 
@@ -286,191 +350,352 @@ module.exports = (params) => {
   const beautifyOptions = params.beautifyOptions || {
     indent_size: 2
   }
-  const beautifyMarkup = markup => params.disableBeautify ? markup : beautify(markup, beautifyOptions)
+  // js-beautify does not treat <picture> and <slot> as inline elements by default
+  const inline = [...(beautifyOptions.inline || beautify.defaultOptions().inline), 'picture', 'slot']
+  const beautifyMarkup = markup => beautify(markup, {
+    ...beautifyOptions,
+    inline,
+    preserve_newlines: false // close the gaps left by removed style, script and slot elements
+  })
 
-  // the dom serializer writes an empty attribute out as data-enhanced="", which says the same thing as the bare form but is not what anyone writing it by hand would write
-  //
-  // only the opening tag of the element just enhanced is touched, so that an attribute written that way somewhere inside it, or text that happens to read the same, is left as it was
-  const bareEnhancedAttribute = markup => {
-    const start = markup.indexOf('<')
-    const end = start === -1 ? -1 : endOfOpeningTag(markup, start)
-    if (end === -1) return markup
-    return markup.slice(0, start) + markup.slice(start, end + 1).replace(new RegExp(`(\\s)${ENHANCED_ATTRIBUTE}=""`), `$1${ENHANCED_ATTRIBUTE}`) + markup.slice(end + 1)
-  }
+  // beautifies markup that may contain styles and scripts. contents with template syntax are passed through as a comment, which js-beautify leaves alone
+  const beautifyTemplate = markup => beautifyMarkup(markup.replace(/(<(style|script)(?=[\s>])[^>]*>)([\s\S]*?)(?=<\/\2>)/gi, (element, openingTag, name, contents) => {
+    return COULD_BE_TEMPLATED.test(contents) ? `${openingTag}/*${hold(contents.trim())}*/` : element
+  })).replace(/\/\*(\uFDD0\d+\uFDD0)\*\//g, '$1')
+  const indentation = /\n([\t ]*)/.exec(beautifyMarkup('<div><p></p></div>'))?.[1] || '' // one level of indentation
 
-  // what to do with an invocation whose definition does not say for itself
+  // the mode for definitions that do not set their own
   const defaultMode = params.mode || 'both'
   if (!MODES.has(defaultMode)) throw new Error(`${MODULE_NAME}: mode must be one of ${[...MODES].join(', ')}, not ${JSON.stringify(defaultMode)}`)
 
-  // jsdom complains about css it cannot parse, which is not something the caller can do anything about
-  //
-  // the complaints are dropped by giving jsdom a console of its own rather than by replacing console.error, which belongs to whatever application is calling this. anything else jsdom has to say is still passed on
+  // ignore css that jsdom cannot parse, and log any other error it reports
   const virtualConsole = new VirtualConsole()
   virtualConsole.on('jsdomError', error => {
     if (error.type !== 'css-parsing') console.error(error.message)
   })
 
-  // every file that could hold a template or an invocation of one, read once
+  // logs each warning once
+  const warned = new Set()
+  function warnOnce (message) {
+    if (warned.has(message)) return
+    warned.add(message)
+    console.warn(`${MODULE_NAME}: ${message}`)
+  }
+
+  // text and enhanced invocations that have been swapped for tokens, to be put back at the end
   //
-  // reading them once is not only quicker: the enhanced markup of one custom element is what the next one is applied to, so a file invoking two of them ends up with both enhanced. re-reading the file for each custom element meant each started again from what was on disk, and only the last one survived into what this returns
+  // an invocation is held as a function that takes the indentation of the line it ends up on
+  const held = []
+  const hold = textOrFunction => `\uFDD0${held.push(textOrFunction) - 1}\uFDD0`
+  function restore (markup, indent = '') {
+    const text = markup.replaceAll(`="${NO_VALUE}"`, '')
+    return text.replace(TOKEN, (token, index, position) => {
+      if (typeof held[index] !== 'function') return held[index] ?? token
+      const lineStart = text.lastIndexOf('\n', position) + 1
+      const lineIndent = (lineStart ? '' : indent) + /^[\t ]*/.exec(text.slice(lineStart, position))[0]
+      return restore(held[index](lineIndent), lineIndent)
+    })
+  }
+
+  // read every file, holding its template language tags
   const files = {}
   for (const file of loopThroughFilesSync(params.templatesDir)) {
     const contents = readTextFile(file)
-    if (contents !== null) files[file] = contents
+    if (contents !== null) files[file] = contents.replace(TEMPLATE_SYNTAX, (match, rawElement, templateTag) => templateTag ? hold(templateTag) : match)
   }
 
-  // find all <template> elements whose ids name a custom element in any of the html templates
-  //
-  // a file without the word <template in it cannot define anything, so it is not handed to jsdom at all, which spares parsing every stylesheet, script and partial in the folder as a document
+  // a document to parse invocations in. each element is taken out as soon as it is parsed, so that nested invocations can be parsed in it too
+  const workspace = new JSDOM('<!DOCTYPE html><html><body></body></html>', { virtualConsole }).window.document
+
+  // whether a node is an element that html does not define, such as the <if> or <loop> of a template language
+  const isTemplateTag = node => node instanceof workspace.defaultView.HTMLUnknownElement
+
+  // find every <template> that defines a custom element
   const allTemplateElements = {}
   for (const [file, contents] of Object.entries(files)) {
     if (!asciiLowerCase(contents).includes('<template')) continue
-    const { document } = new JSDOM(contents, { virtualConsole }).window
-    for (const templateElement of document.querySelectorAll('template')) {
+    const dom = new JSDOM(contents, { virtualConsole, includeNodeLocations: true })
+    for (const templateElement of dom.window.document.querySelectorAll('template')) {
       const id = templateElement.id
       if (!isCustomElementName(id)) continue
-      // a definition may say how it wants to be enhanced, which is a property of the component rather than of any one place it is used
+      // a definition can set its own mode
       const mode = templateElement.getAttribute('mode') || defaultMode
       if (!MODES.has(mode)) throw new Error(`${MODULE_NAME}: <template id="${id}"> asks for mode ${JSON.stringify(mode)}, which is not one of ${[...MODES].join(', ')}`)
       const previous = allTemplateElements[id]
-      if (previous) console.warn(`${MODULE_NAME}: <template id="${id}"> is defined more than once, in ${previous.file} and in ${file}. the one in ${file} is used`)
-      allTemplateElements[id] = { definition: templateElement, mode, file }
+      const linked = previous && previous.file !== file && fs.realpathSync(previous.file) === fs.realpathSync(file) // the same file reached through a symbolic link
+      if (previous && !linked) console.warn(`${MODULE_NAME}: <template id="${id}"> is defined more than once, in ${previous.file} and in ${file}. the one in ${file} is used`)
+
+      // html does not let a custom element close itself, so the parser puts what follows it inside it. move that back out, and warn because a browser will not
+      for (const nested of templateElement.content.querySelectorAll('*')) {
+        const location = nested.localName.includes('-') && dom.nodeLocation(nested)
+        if (!location || location.endTag || !readOpeningTag(contents, location.startOffset)?.closesItself) continue
+        if (nested.innerHTML.trim()) warnOnce(`the <template> of <${id}> holds a <${nested.localName} /> that closes itself, which html does not let a custom element do, so a browser puts everything after it inside it. write out its closing tag`)
+        nested.after(...nested.childNodes)
+      }
+
+      // what will not work as it is written, which is logged if the component is used
+      const warnings = []
+
+      // a form outside the component cannot submit a named control in its shadow root. controls with a form attribute are skipped
+      const formControl = mode !== 'light' && [...templateElement.content.querySelectorAll('input[name], select[name], textarea[name], button[name]')]
+        .find(control => !control.closest('form') && !control.hasAttribute('form') && !['button', 'reset'].includes(control.type))
+      if (formControl) warnings.push(`the <template> of <${id}> has a <${formControl.localName}> with a name. a form will not submit what the user enters in it. put a <slot> there instead and write the <${formControl.localName}> between the tags of <${id}> in the page, or add form="" to it if it is not meant to be submitted`)
+
+      // the parser only keeps the first of two attributes with the same name, such as one in each branch of a condition
+      for (const element of templateElement.content.querySelectorAll('*')) {
+        const openingTag = dom.nodeLocation(element)?.startTag
+        if (!openingTag || ![...element.attributes].some(({ name }) => name.includes('\uFDD0'))) continue
+        const names = asciiLowerCase(contents.slice(openingTag.startOffset, openingTag.endOffset)).replace(/=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/g, ' ').split(/[\s/>]+/)
+        const repeated = names.find((name, index) => names.indexOf(name) < index)
+        if (repeated) warnings.push(`the <template> of <${id}> has a <${element.localName}> with two ${repeated} attributes, and html only keeps the first. write one, with the condition inside its value`)
+      }
+
+      // the parser moves a template language tag out of a table unless it is in a cell, and leaves elements such as <loop> out of a select
+      for (const element of templateElement.content.querySelectorAll('table, select')) {
+        const { startOffset, endOffset } = dom.nodeLocation(element)
+        const kept = tagsIn(element.outerHTML)
+        const lost = tagsIn(contents.slice(startOffset, endOffset)).find(tag => {
+          const index = kept.indexOf(tag)
+          if (index !== -1) kept.splice(index, 1)
+          return index === -1 && (tag[0] !== '<' || isTemplateTag(workspace.createElement(tag.slice(1))))
+        })
+        if (lost) warnings.push(`the <template> of <${id}> has ${lost[0] === '<' ? `${lost}>` : restore(lost)} in a <${element.localName}>${element.localName === 'table' ? ' but outside its cells' : ''}, which html does not allow, so it will not work. put a <slot> there instead and write the <${element.localName}> between the tags of <${id}> in the page`)
+      }
+
+      allTemplateElements[id] = {
+        definition: templateElement,
+        mode,
+        file,
+        hasDefaultSlot: [...templateElement.content.querySelectorAll('slot')].some(slot => !slot.getAttribute('name')),
+        warnings
+      }
     }
   }
   const customElementNames = new Set(Object.keys(allTemplateElements))
 
-  // one document to parse every invocation in, rather than a new one for each
-  //
-  // it is only used to parse: an element is taken out of it straight away and serialized from where it is, so that enhancing the invocations nested inside one, which parses each of them here in turn, does not disturb it
-  const workspace = new JSDOM('<!DOCTYPE html><html><body></body></html>', { virtualConsole }).window.document
+  // whether a node is certain to be a block element, which makes a line break beside it invisible
+  const isBlock = node => node.nodeType === 1 && !inline.includes(node.localName) && !node.localName.includes('-') && !isTemplateTag(node)
 
-  // every invocation of a known custom element in a stretch of markup, enhanced, with everything around them left as it was
+  // finds the attributes of an element that are inside a condition of a template language. teddy writes those in the values of true="" and false=""
+  function conditionalAttributes (element) {
+    const conditional = new Map() // whether each attribute is, going by the first one with that name because html ignores the rest
+    const add = (name, isConditional) => conditional.has(name) || conditional.set(name, isConditional)
+    let depth = 0 // how many conditions are open
+    for (const { name, value } of element.attributes) {
+      if (name === 'true' || name === 'false') for (const [, inner] of value.matchAll(/([^\s=]+)\s*=/g)) add(inner.toLowerCase(), true)
+      // every second part is the index of a held tag
+      name.split(/\uFDD0(\d+)\uFDD0/).forEach((part, index) => {
+        if (index % 2 === 0) return add(part, depth > 0)
+        if (CLOSES_BLOCK.test(held[part])) depth--
+        if (OPENS_BLOCK.test(held[part])) depth++
+      })
+    }
+    return conditional
+  }
+
+  // finds the tags open around each invocation, starting from the outermost <p>, <a> or <button>, by parsing the markup with a probe in place of each one
+  function openAround (markup, spans, around) {
+    const opened = spans.map(() => '')
+    if (!around && !/<(?:p|a|button)[\s/>]/i.test(markup)) return opened
+    let at = 0
+    let probed = around
+    spans.forEach(({ start, end }, index) => {
+      probed += `${markup.slice(at, start)}<pewc-probe id="${index}"></pewc-probe>`
+      at = end
+    })
+    workspace.body.innerHTML = probed
+    const roots = [workspace.body]
+    for (const root of roots) {
+      roots.push(...[...root.querySelectorAll('template')].map(template => template.content))
+      for (const probe of root.querySelectorAll('pewc-probe')) {
+        let tags = ''
+        for (let parent = probe.parentElement; parent && parent !== workspace.body; parent = parent.parentElement) {
+          tags = `<${parent.localName}>${tags}`
+          if (CLOSED_BY_CONTENTS.has(parent.localName)) opened[probe.id] = tags
+        }
+      }
+    }
+    return opened
+  }
+
+  // whether the parser would move some of this markup out of its custom element, such as a <div> inside a <p>. `around` is the tags open around that element
+  function wouldEscape (markup, around) {
+    workspace.body.innerHTML = markup
+    const intended = workspace.body.innerHTML
+    workspace.body.innerHTML = `${around}<pewc-probe>${markup}</pewc-probe>`
+    return workspace.querySelector('pewc-probe')?.innerHTML !== intended
+  }
+
+  // enhances every invocation in some markup and leaves the rest as it was
   //
-  // `expanding` is the chain of components whose markup this is part of. a component that invokes itself, directly or through another, would expand forever, so an invocation of one already in the chain is left for its javascript to render, marked so that a later pass over the output leaves it alone too
-  const warnedAboutRecursion = new Set()
-  function enhanceMarkup (markup, expanding) {
+  // `context.expanding` is the components being expanded, so that one that invokes itself is not expanded forever
+  //
+  // `context.within` is `shadow` or `fallback` inside the output of `both`, where nested components only need the same half
+  //
+  // `context.around` is the tags open around the markup, as found by `openAround`
+  //
+  // `context.file` is the file the markup is in
+  function enhanceMarkup (markup, context) {
     const lowerMarkup = asciiLowerCase(markup)
     const ranges = ignoredRanges(markup, lowerMarkup)
-    let output = ''
+    const spans = []
     let at = 0
     while (true) {
       const found = nextInvocation(lowerMarkup, ranges, customElementNames, at)
       if (!found) break
       const span = elementSpan(markup, lowerMarkup, ranges, found.name, found.start)
-      if (!span) { // never closed, which leaves that one alone but not every invocation after it
-        output += markup.slice(at, found.start + 1)
-        at = found.start + 1
-        continue
-      }
-      output += markup.slice(at, span.start) + enhance(markup.slice(span.start, span.end), found.name, expanding)
-      at = span.end // whatever is nested inside this element is dealt with by enhancing it
+      if (span) spans.push({ ...span, name: found.name })
+      at = span ? span.end : found.start + 1 // skip past the invocation, or only its < if it is never closed
     }
+    if (!spans.length) return markup
+
+    const opened = openAround(markup, spans, context.around)
+    let output = ''
+    at = 0
+    spans.forEach(({ start, end, name }, index) => {
+      output += markup.slice(at, start) + enhance(markup.slice(start, end), name, { ...context, around: opened[index] })
+      at = end
+    })
     return output + markup.slice(at)
   }
 
-  // what one invocation of a custom element becomes
-  function enhance (invocation, customElement, expanding) {
-    if (expanding.includes(customElement)) {
-      if (!warnedAboutRecursion.has(customElement)) {
-        warnedAboutRecursion.add(customElement)
-        console.warn(`${MODULE_NAME}: <${customElement}> invokes itself (${[...expanding.slice(expanding.indexOf(customElement)), customElement].join(' > ')}). the inner one is left for its javascript to render`)
-      }
-      const nameEnd = customElement.length + 1
-      return invocation.slice(0, nameEnd) + ` ${ENHANCED_ATTRIBUTE}` + invocation.slice(nameEnd)
-    }
-
+  // enhances one invocation of a custom element
+  function enhance (invocation, customElement, context) {
+    // the element is parsed to look things up, but its tags and children are written out from the source because parsing alters them
+    const openingTag = readOpeningTag(invocation, 0)
+    const closingTagStart = openingTag.closesItself ? invocation.length : invocation.lastIndexOf('</')
+    const children = invocation.slice(openingTag.end + 1, closingTagStart)
     workspace.body.innerHTML = invocation
     const element = workspace.body.firstElementChild
-    if (!element) return invocation
     element.remove()
 
-    // an invocation that has been enhanced already is kept exactly as it came in, rather than reformatted, so that nothing about it changes. it can still hold invocations that have not been, in its light dom or in a shadow root written into it, and only those are enhanced
-    if (alreadyEnhanced(element)) {
-      const openingTagEnd = endOfOpeningTag(invocation, 0)
-      if (invocation[openingTagEnd - 1] === '/') return invocation
-      const closingTagStart = invocation.lastIndexOf('</')
-      return invocation.slice(0, openingTagEnd + 1) + enhanceMarkup(invocation.slice(openingTagEnd + 1, closingTagStart), expanding) + invocation.slice(closingTagStart)
+    // children belong to the page, so this component is not added to `expanding` for them
+    const enhanceChildren = () => enhanceMarkup(children, { ...context, around: context.around && `${context.around}<${customElement}>` })
+
+    // an enhanced invocation is left as it is, apart from any others nested inside it
+    if (alreadyEnhanced(element)) return invocation.slice(0, openingTag.end + 1) + enhanceChildren() + invocation.slice(closingTagStart)
+
+    if (context.expanding.includes(customElement)) {
+      const chain = [...context.expanding.slice(context.expanding.indexOf(customElement)), customElement]
+      warnOnce(`<${customElement}> invokes itself (${chain.join(' > ')}). the inner one is left for its javascript to render`)
+      const nameEnd = customElement.length + 1
+      return `${invocation.slice(0, nameEnd)} ${ENHANCED_ATTRIBUTE}${invocation.slice(nameEnd, openingTag.end + 1)}${enhanceChildren()}${invocation.slice(closingTagStart)}`
     }
 
-    const { definition, mode } = allTemplateElements[customElement]
+    const { definition, mode, file, hasDefaultSlot, warnings } = allTemplateElements[customElement]
+    warnings.forEach(warnOnce)
 
-    // js-beautify treats <template> as an inline element and so will not break the line before one. the pieces of a component are put on lines of their own here instead, which it then indents. with beautifying turned off they are joined as they were, this module having been asked to leave the markup alone
-    const gap = params.disableBeautify ? '' : '\n'
+    // the names of the slots this invocation fills, with '' for the default slot
+    const given = new Set()
+    const give = parent => {
+      for (const child of parent.childNodes) {
+        if (isTemplateTag(child)) give(child)
+        else if (child.nodeType === 1 || (child.nodeType === 3 && !isBlank(child.data))) given.add(child.getAttribute?.('slot') || '')
+      }
+    }
+    give(element)
 
     const values = new Map()
-    for (const attribute of element.attributes) values.set(attribute.name.toLowerCase(), attribute.value)
+    for (const { name, value } of element.attributes) values.set(name.toLowerCase(), value)
+    const conditional = conditionalAttributes(element)
 
-    // the component's markup, with the attribute values written on this invocation put where its template literals were, and any component it invokes enhanced in turn
-    //
-    // a shadow root renders the style, script and slot elements it is given, so it keeps them. light dom fallback markup can use none of them: a style element would leak to the rest of the page, a slot projects nothing when there is no shadow root to project it into, and a script would run a second time once the component upgrades. so they are removed from a fallback
-    //
-    // what comes back is markup rather than a dom. the enhanced invocations nested in it are serialized already, and parsing them again only to serialize them a second time would undo details such as the bare data-enhanced attribute
-    function componentMarkup (forShadowRoot) {
-      // clone the <template> markup so we can construct a more verbose, progressive enhancement-compatible version of the web component
-      const template = definition.content.cloneNode(true)
+    // fills in the literals in some text, including any inside held template language tags
+    function fill (text, escape = value => value) {
+      const valueOf = (literal, name) => {
+        const key = name.toLowerCase()
+        if (conditional.get(key)) warnOnce(`<${customElement}> in ${context.file} has a condition around its ${key} attribute, so it comes out the same whether the condition is true or not. put the condition inside the value instead, or around the whole element`)
+        return values.has(key) ? escape(values.get(key)) : literal
+      }
+      return text
+        .replace(TOKEN, (token, index) => held[index]?.includes?.('${') ? hold(held[index].replace(TEMPLATE_LITERAL, valueOf)) : token)
+        .replace(TEMPLATE_LITERAL, valueOf)
+    }
 
-      // remove elements that are not needed in the progressive enhancement context from the <template> markup
-      if (!forShadowRoot) template.querySelectorAll('style, script, slot').forEach(el => el.remove())
-
+    // a copy of the component's markup, and the context for invocations nested in it
+    const cloneDefinition = () => {
       const container = workspace.createElement('div')
-      container.appendChild(template)
-      fillTemplateLiterals(container, values)
+      container.append(workspace.importNode(definition.content, true))
+      return container
+    }
+    const nestedContext = within => ({ expanding: [...context.expanding, customElement], within, around: '', file })
 
-      // `both` carries the fallback beside the shadow root, held out of the component's slots so that it shows only where the shadow root was not built
-      if (!forShadowRoot && mode === 'both') holdOutOfSlots(container)
+    // the element's own children, which go after whatever is added
+    const light = isBlank(children) ? '' : enhanceChildren()
+    const startsWithSpace = light !== '' && isBlank(light[0])
+    const endsWithSpace = light !== '' && isBlank(light.at(-1))
 
-      const markup = enhanceMarkup(container.innerHTML, [...expanding, customElement])
-      if (params.disableBeautify) return markup
-      const componentBeautifyOptions = { ...beautifyOptions }
-      componentBeautifyOptions.preserve_newlines = false // remove newlines from components in case any style, script, or slot elements have been removed
-      return beautify(markup, componentBeautifyOptions)
+    // white space counts as content in a default slot and hides the slot's own contents, so it is only added where there is some already
+    const canAddSpace = !hasDefaultSlot || startsWithSpace
+
+    // the shadow root gets all of the component's markup
+    let shadowRoot = ''
+    if (mode === 'shadow' || (mode === 'both' && context.within !== 'fallback')) {
+      const container = cloneDefinition()
+      fillTemplateLiterals(container, fill)
+      shadowRoot = `<template shadowrootmode="open">${enhanceMarkup(container.innerHTML, nestedContext('shadow'))}</template>`
     }
 
-    // the element with what it now holds, written out around that markup rather than by setting it as the element's contents and serializing the lot, for the same reason
-    element.setAttribute(ENHANCED_ATTRIBUTE, '')
-    const shell = element.cloneNode(false).outerHTML
-    const closingTag = `</${element.localName}>`
-    const openingTag = shell.slice(0, shell.length - closingTag.length)
-    const wrap = contents => bareEnhancedAttribute(beautifyMarkup(openingTag + contents + closingTag))
-
-    if (mode === 'light') {
-      let fallback = componentMarkup(false)
-
-      // move any component child elements with slot attributes to the root of the component's light dom because such elements always need to be at the root to be accepted by the web component JS
-      //
-      // one that belongs to something else is left where it is: a child of an element already being moved goes along with it rather than being moved a second time beside it, and one inside another custom element is that element's slotted content, not this one's
-      const belongsToThisElement = slotted => {
-        for (let ancestor = slotted.parentElement; ancestor !== element; ancestor = ancestor.parentElement) {
-          if (ancestor.hasAttribute('slot') || ancestor.localName.includes('-')) return false
+    // the fallback leaves out styles and scripts. each slot is replaced with its own contents, or removed if the invocation fills it
+    let fallback = [] // one piece for each top level node if no space can be added between them, or one for all of them
+    let fallbackStartsClear = false // whether a line break before it would be invisible
+    let fallbackEndsClear = false // the same after it
+    if (mode === 'light' || (mode === 'both' && context.within !== 'shadow')) {
+      const container = cloneDefinition()
+      container.querySelectorAll('style, script').forEach(el => el.remove())
+      container.querySelectorAll('slot').forEach(slot => slot.replaceWith(...(given.has(slot.getAttribute('name') || '') ? [] : slot.childNodes)))
+      fillTemplateLiterals(container, fill)
+      const nested = nestedContext(mode === 'both' ? 'fallback' : context.within)
+      const nodes = [...container.childNodes].filter(node => node.nodeType !== 3 || !isBlank(node.data))
+      if (nodes.length) {
+        fallbackStartsClear = isBlock(nodes[0]) || isBlank(container.innerHTML[0])
+        fallbackEndsClear = isBlock(nodes.at(-1)) || isBlank(container.innerHTML.at(-1))
+        if (context.around && wouldEscape(restore(enhanceMarkup(container.innerHTML, nested)), context.around)) {
+          // the parser does not move content out of an <object>, and a browser shows what is inside one that has no data. chromium hides any child of it that has a slot attribute
+          const wrapper = workspace.createElement('object')
+          for (const child of container.children) child.removeAttribute('slot')
+          wrapper.append(...container.childNodes)
+          container.append(wrapper)
         }
-        return true
+        if (mode === 'both' || hasDefaultSlot) {
+          // space beside a block is not visible
+          const isBesideBlock = text => [text.previousSibling, text.nextSibling ?? element.firstChild].some(node => node && isBlock(node))
+          holdOutOfSlots(container, text => !isBlank(text.data) || (!canAddSpace && !isBesideBlock(text)))
+        }
+        const pieces = canAddSpace
+          ? [container.innerHTML]
+          : [...container.childNodes].filter(node => node.nodeType !== 3).map(node => node.outerHTML ?? `<!--${node.data}-->`)
+        fallback = pieces.map(piece => enhanceMarkup(piece, nested))
       }
-      for (const slotted of element.querySelectorAll('[slot]')) {
-        if (belongsToThisElement(slotted)) fallback += enhanceMarkup(slotted.outerHTML, expanding)
-      }
-
-      // replace the original custom element with the new progressive enhancement-friendly version of the element
-      return wrap(beautifyMarkup(fallback))
     }
 
-    // the other modes build a shadow root, and what the element already holds is the light dom the slots in that shadow root project, so it is kept as it was written rather than replaced
-    //
-    // nothing is hoisted out of it either: only a direct child of the element can be assigned to a slot, so moving one that is nested deeper would change which content the author had put where in order to make a slot claim it. any component invoked in it is enhanced, that being written by the author rather than by this component, so it is not part of the chain being expanded
-    const light = enhanceMarkup(element.innerHTML, expanding)
-    const pieces = [`<template shadowrootmode="open">${componentMarkup(true)}</template>`]
-    if (mode === 'both') pieces.push(componentMarkup(false))
-    if (light.trim()) pieces.push(light)
-    return wrap(gap + beautifyMarkup(pieces.join(gap)))
+    const opening = `${invocation.slice(0, openingTag.closesItself ? openingTag.end - 1 : openingTag.end).trimEnd()} ${ENHANCED_ATTRIBUTE}>`
+    const closing = openingTag.closesItself ? `</${customElement}>` : invocation.slice(closingTagStart)
+    if (params.disableBeautify) return opening + shadowRoot + fallback.join('') + light + closing
+
+    // put each part on its own line wherever the line break is not visible
+    const lightStartsClear = startsWithSpace || isBlock(element.firstChild ?? element)
+    const breakAtStart = canAddSpace && (fallback.length ? fallbackStartsClear : !light || lightStartsClear)
+    const breakBeforeLight = canAddSpace && !startsWithSpace && (fallback.length ? fallbackEndsClear || lightStartsClear : breakAtStart)
+    const breakAtEnd = light
+      ? !hasDefaultSlot && !endsWithSpace && isBlock(element.lastChild ?? element)
+      : canAddSpace && (fallback.length ? fallbackEndsClear : shadowRoot !== '')
+    return hold(indent => {
+      const newLine = `\n${indent}${indentation}`
+      const layOut = markup => beautifyTemplate(indent + indentation + markup).trim() // js-beautify indents every line to match the first
+      let output = opening
+      if (shadowRoot) output += (breakAtStart ? newLine : '') + layOut(shadowRoot)
+      if (fallback.length) output += (breakAtStart ? newLine : '') + fallback.map(layOut).join('')
+      if (light) output += (breakBeforeLight ? newLine : '') + light
+      return output + (breakAtEnd ? `\n${indent}` : '') + closing
+    })
   }
 
-  // enhance every invocation in every file, each file being gone over once for all of the custom elements together
-  //
-  // a component whose markup invokes another component has that one enhanced as part of it, whichever of the two was defined first. going over a file once for each custom element in turn, as this once did, only reached the inner one when its turn happened to come after the outer one's
+  // enhance each file and return the ones that changed
   const editedFiles = {}
   if (customElementNames.size) {
     for (const file in files) {
-      const markup = enhanceMarkup(files[file], [])
-      if (markup !== files[file]) editedFiles[file] = markup
+      const markup = enhanceMarkup(files[file], { expanding: [], within: null, around: '', file })
+      if (markup !== files[file]) editedFiles[file] = restore(markup)
     }
   }
 

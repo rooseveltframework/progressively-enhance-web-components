@@ -10,11 +10,10 @@ const editedFiles = require('../../progressively-enhance-web-components')({
 })
 
 // copy unmodified templates to a modified templates directory
-fs.copySync(viewsDir, preprocessedViewsDir)
+fs.emptyDirSync(preprocessedViewsDir) // remove the previous copy so that deleted templates do not linger
+fs.copySync(viewsDir, preprocessedViewsDir, { dereference: true }) // copy symlinks as real files so that writing to the copy does not change the originals
 
 // update the relevant templates
-//
-// the keys are file paths built with path.join, so they are written with whatever separator the platform uses. rebuilding each destination from the path relative to the templates directory is what keeps that working on windows, where a string replace of 'mvc/views' matches nothing in 'mvc\views\pageWithForm.html' and every template is left unenhanced
 for (const file in editedFiles) {
   fs.writeFileSync(path.join(preprocessedViewsDir, path.relative(viewsDir, file)), editedFiles[file])
 }
@@ -52,7 +51,8 @@ compiler.run((err, stats) => {
   } else {
     // start express server
     const port = 3000
-    app.listen(port, () => {
+    app.listen(port, error => {
+      if (error) throw error // such as when the port is taken
       console.log(`🎧 express sample app server is running on http://localhost:${port}`)
     })
   }

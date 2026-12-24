@@ -18,13 +18,13 @@
   <article id="page-contents">
     {pageContent|s}
   </article>
-  <noparse> {! the noparse tag prevents the teddy templating system from parsing any children of this block which is necessary to prevent teddy from trying to parse the template literals below !}
+  <noparse> {! noparse stops teddy from parsing the template literals below !}
     <template id="word-count">
       <style>
         div {
           position: relative;
         }
-        textarea {
+        ::slotted(textarea) {
           margin-top: 35px;
           width: 100%;
           box-sizing: border-box;
@@ -39,8 +39,9 @@
         }
       </style>
       <div>
-        <textarea rows="10" cols="50" name="${elId}" id="${elId}">${text}</textarea>
+        <slot name="field"></slot>
         <slot name="description"></slot>
+        <p>Aim for ${goal} words.</p>
         <span class="word-count"></span>
       </div>
     </template>
